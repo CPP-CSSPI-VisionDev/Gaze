@@ -23,10 +23,12 @@ Put this file at: vision/gestures/gaze_pi.py
 
 Quick start on the Pi:
 
-    # one-time: get the pose model (it is gitignored, not in the repo)
+    # one-time: get both models (they are gitignored, not in the repo)
     mkdir -p vision/gestures/switch2/models
     curl --fail -L 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task' \
       -o vision/gestures/switch2/models/pose_landmarker_lite.task
+    curl --fail -L 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task' \
+      -o vision/gestures/switch2/models/face_landmarker.task
 
     # check imports and model without touching the camera
     python vision/gestures/gaze_pi.py --check
@@ -76,9 +78,14 @@ from head_gating.head_pose import (                   # Havish, head pose
     UNKNOWN,
 )
 
-# Default location of Google's pose model file. It is in .gitignore, so you
-# must download it on the Pi before the first run.
-DEFAULT_MODEL = HERE / "switch2" / "models" / "pose_landmarker_lite.task"
+# Default locations of Google's model files. Both are in .gitignore, so you
+# must download them on the Pi before the first run.
+#
+# Two models run per frame:
+#   face_landmarker  -> head orientation, the attention gate
+#   pose_landmarker  -> body landmarks, the two arm gestures
+DEFAULT_MODEL      = HERE / "switch2" / "models" / "pose_landmarker_lite.task"
+DEFAULT_FACE_MODEL = HERE / "switch2" / "models" / "face_landmarker.task"
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +207,9 @@ def build_parser():
 
     # --- models ---
     p.add_argument("--model", type=Path, default=DEFAULT_MODEL,
-                   help="Path to pose_landmarker_lite.task")
+                   help="Path to pose_landmarker_lite.task (body gestures)")
+    p.add_argument("--face-model", type=Path, default=DEFAULT_FACE_MODEL,
+                   help="Path to face_landmarker.task (head gate)")
     p.add_argument("--calibration",
                    help="Camera calibration JSON from calibrate_camera.py. "
                         "Without it the head angles are only approximate.")
@@ -264,16 +273,21 @@ def validate(args):
         raise ValueError("Resolution and --min-face must be positive.")
     if args.min_blur < 0 or args.max_error <= 0:
         raise ValueError("--min-blur must be >= 0 and --max-error must be > 0.")
-    if not args.model.is_file():
-        raise FileNotFoundError(
-            f"Pose model not found: {args.model}\n"
-            "Download it with:\n"
-            "  mkdir -p vision/gestures/switch2/models\n"
-            "  curl --fail -L 'https://storage.googleapis.com/mediapipe-models/"
-            "pose_landmarker/pose_landmarker_lite/float16/latest/"
-            "pose_landmarker_lite.task' -o vision/gestures/switch2/models/"
-            "pose_landmarker_lite.task"
-        )
+    for label, path, url in (
+        ("Pose", args.model,
+         "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+         "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"),
+        ("Face", args.face_model,
+         "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+         "face_landmarker/float16/latest/face_landmarker.task"),
+    ):
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{label} model not found: {path}\n"
+                "Download it with:\n"
+                "  mkdir -p vision/gestures/switch2/models\n"
+                f"  curl --fail -L '{url}' -o {path}"
+            )
     if args.esp_url:
         # The template must contain both placeholders. Checking for the exact
         # text matters: .format() on a string with no placeholders quietly
@@ -320,7 +334,7 @@ def open_camera(args):
 # The head gate: one frame in, a status out
 # ---------------------------------------------------------------------------
 
-def read_head_pose(frame, mesh, camera, args):
+def read_head_pose(image, frame, face_landmarker, timestamp_ms, camera, args):
     """Estimate head pose for one frame.
 
     Returns (pose, box, reason):
@@ -331,17 +345,24 @@ def read_head_pose(frame, mesh, camera, args):
     These are the same quality checks Havish uses in attention_gate.py. They
     exist because MediaPipe will happily return a confident-looking face that
     is too small, too blurry, half out of frame, or partly hidden.
+
+    Note on the API: Havish's attention_gate.py uses mp.solutions.face_mesh,
+    the older MediaPipe interface. That interface was removed in MediaPipe 1.x,
+    so this uses FaceLandmarker from the Tasks API instead. Both return the
+    same face landmark indices, so head_pose.py works unchanged either way.
+    The landmark list here is already flat, where face_mesh wrapped it in a
+    .landmark attribute.
     """
     height, width = frame.shape[:2]
-    result = mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-    faces = result.multi_face_landmarks or []
+    result = face_landmarker.detect_for_video(image, timestamp_ms)
+    faces = getattr(result, "face_landmarks", None) or []
 
     if not faces:
         return None, None, "No face"
     if len(faces) > 1:
         return None, None, "Multiple faces - one person at a time"
 
-    landmarks = faces[0].landmark
+    landmarks = faces[0]
     xy = np.array([(p.x * width, p.y * height) for p in landmarks])
     x1, y1 = np.floor(xy.min(axis=0)).astype(int)
     x2, y2 = np.ceil(xy.max(axis=0)).astype(int)
@@ -444,6 +465,7 @@ def main():
     if args.check:
         print("Imports OK: switch1_detector, switch2.detector, head_gating.head_pose")
         print(f"Pose model found: {args.model}")
+        print(f"Face model found: {args.face_model}")
         print(f"Calibration: {args.calibration or 'none (angles will be approximate)'}")
         if args.esp_url:
             print(f"ESP example URL: {args.esp_url.format(n=1, state='on')}")
@@ -465,6 +487,18 @@ def main():
     # Both lights start ON, matching Lahari's integration and Kevin's demo.
     switch_state = {1: True, 2: True}
 
+    # The head gate. num_faces=2 so that a second person in frame is detected
+    # and rejected, rather than silently gating on whoever was found first.
+    face_options = mp_vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(
+            model_asset_path=str(args.face_model)),
+        running_mode=mp_vision.RunningMode.VIDEO,
+        num_faces=2,
+        min_face_detection_confidence=0.7,
+        min_face_presence_confidence=0.7,
+        min_tracking_confidence=0.7,
+    )
+
     pose_options = mp_vision.PoseLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=str(args.model)),
         running_mode=mp_vision.RunningMode.VIDEO,
@@ -477,7 +511,7 @@ def main():
     cap = open_camera(args)
     camera = None
     previous_box = None
-    last_pose_timestamp = -1
+    last_timestamp = -1
     previous_status = None
     frame_number = 0
     fps = 0.0
@@ -492,12 +526,8 @@ def main():
 
     try:
         with ExitStack() as stack:
-            mesh = stack.enter_context(mp.solutions.face_mesh.FaceMesh(
-                max_num_faces=2,
-                refine_landmarks=False,
-                min_detection_confidence=0.7,
-                min_tracking_confidence=0.7,
-            ))
+            face_landmarker = stack.enter_context(
+                mp_vision.FaceLandmarker.create_from_options(face_options))
             landmarker = stack.enter_context(
                 mp_vision.PoseLandmarker.create_from_options(pose_options))
 
@@ -535,8 +565,20 @@ def main():
                     raise RuntimeError("Frame size changed mid-run; "
                                        "calibration no longer applies.")
 
+                # Both models run in VIDEO mode, which requires timestamps
+                # that always increase. One shared counter per frame satisfies
+                # both, even though the pose model only sees some frames.
+                timestamp_ms = max(last_timestamp + 1,
+                                   time.monotonic_ns() // 1_000_000)
+                last_timestamp = timestamp_ms
+
+                # Convert once and reuse for both models.
+                rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
                 # ---- step 1: the head gate ----
-                pose, box, reason = read_head_pose(raw, mesh, camera, args)
+                pose, box, reason = read_head_pose(
+                    image, raw, face_landmarker, timestamp_ms, camera, args)
                 if box_jumped(previous_box, box):
                     gate.reset()
                     hold.reset()
@@ -551,15 +593,7 @@ def main():
                 pose_ran = False
                 if attention_allowed or args.always_pose:
                     pose_ran = True
-                    rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
-                    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-
-                    # MediaPipe VIDEO mode needs timestamps that always go up.
-                    timestamp = max(last_pose_timestamp + 1,
-                                    time.monotonic_ns() // 1_000_000)
-                    last_pose_timestamp = timestamp
-
-                    pose_result = landmarker.detect_for_video(image, timestamp)
+                    pose_result = landmarker.detect_for_video(image, timestamp_ms)
                     if pose_result.pose_landmarks:
                         points = pose_result.pose_landmarks[0]
 
